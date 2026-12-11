@@ -104,9 +104,11 @@ jobs:
       - name: Add nasher to PATH
         run: echo "$RUNNER_TEMP/nasher-bin" >> "$GITHUB_PATH"
 
-      # nasher calls nwn_script_comp as an external binary, and the nwsync_pages
-      # job (further down) needs nwn_nwsync_write. Since neverwinter.nim is no
-      # longer built from source here, both come prebuilt from the release of
+      # nasher calls several neverwinter.nim tools as external binaries:
+      # nwn_gff, nwn_tlk (JSON <-> GFF/TLK conversion), nwn_erf (packing .mod/.hak)
+      # and nwn_script_comp (compiler). The nwsync_pages job (further down)
+      # additionally needs nwn_nwsync_write. Since neverwinter.nim is no longer
+      # built from source here, all of them come prebuilt from the release of
       # the same tag that nasher was compiled against.
       - name: Cache neverwinter.nim tools
         id: cache-nwtools
@@ -123,8 +125,10 @@ jobs:
         run: |
           gh release download "$NW_TAG" -R niv/neverwinter.nim --pattern "neverwinter-x86_64-linux-gnu.zip" -D "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/nwtools"
-          unzip -o -j "$RUNNER_TEMP/neverwinter-x86_64-linux-gnu.zip" nwn_script_comp nwn_nwsync_write -d "$RUNNER_TEMP/nwtools"
-          chmod +x "$RUNNER_TEMP/nwtools/nwn_script_comp" "$RUNNER_TEMP/nwtools/nwn_nwsync_write"
+          unzip -o -j "$RUNNER_TEMP/neverwinter-x86_64-linux-gnu.zip" \
+            nwn_gff nwn_tlk nwn_erf nwn_script_comp nwn_nwsync_write \
+            -d "$RUNNER_TEMP/nwtools"
+          chmod +x "$RUNNER_TEMP/nwtools/"nwn_*
           rm "$RUNNER_TEMP/neverwinter-x86_64-linux-gnu.zip"
 
       - name: Add neverwinter.nim tools to PATH
