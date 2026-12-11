@@ -4,7 +4,7 @@ A GitHub template repository for building [Neverwinter Nights: Enhanced Edition]
 
 On every push to `main`, the workflow:
 
-1. **Builds** `nasher` itself from source (via `nimble`) and packs the module from `src/` (`nasher pack --default`), using nasher's built-in [`nwn_script_comp`](https://github.com/niv/neverwinter.nim) compiler — actively maintained alongside EE, unlike the older standalone `nwnsc`
+1. **Builds** `nasher` itself from source (only nasher, not the full `neverwinter.nim` toolset) and packs the `zip` group from `nasher.cfg` (`nasher pack zip`: module, HAK and TLK), using nasher's default [`nwn_script_comp`](https://github.com/niv/neverwinter.nim) compiler — actively maintained alongside EE, unlike the older standalone `nwnsc`
 2. **Releases** the packed `.mod`/`.hak`/`.tlk` as a dated GitHub Release
 3. **Publishes** the module as an `nwsync` repository via GitHub Pages, so players can install and update it directly from inside the game — no manual `.mod`/`.hak`/`.tlk` distribution needed
 
@@ -23,7 +23,7 @@ On every push to `main`, the workflow:
    This value identifies the module across all future builds. **Do not change it later** — if it changes, the game will treat the next version as a completely new, unrelated module instead of an update to the existing one.
 
 3. **Fill in `nasher.cfg`**
-   Set `[package] name`, `description`, `version`, and the target `.mod` filename under `[target]`.
+   Set `[package] name`, `description`, `version`, and the file names of the three targets (`.mod`, `.hak`, `.tlk`). All three belong to the group `zip`, which is what the workflow builds. For nwsync, the HAK/TLK names should not be the same as the module name.
 
 4. **Fill in `repository.json`**
    This is the catalog entry the in-game module browser reads (`ROOTURL/repository.json`). It is hand-maintained — the CI workflow only fills in build-specific fields (version hash, timestamp, contact/author) before publishing. Edit at least:
@@ -61,12 +61,14 @@ The game will list your module, and can install or update it directly from there
 
 ## How the workflow builds nasher
 
-Rather than using a pre-built third-party wrapper, the `ci_build` job builds everything itself for full version control and transparency:
+Rather than using a pre-built third-party wrapper action, the `ci_build` job builds nasher itself, for full version control and transparency — and keeps that cheap:
 
-- Downloads the official NWN dedicated server package (pinned via `NWNSERVER_VERSION` in the workflow's `env:` block) to provide `nwscript.nss` and standard includes via `NWN_ROOT`/`NWN_HOME`, needed by the compiler
-- Installs Nim (`jiro4989/setup-nim-action`) and builds `nasher` from source with `nimble install nasher`, which also builds its dependency `neverwinter.nim` — including `nwn_script_comp` (the compiler) and `nwn_nwsync_write` (used later for the nwsync repo)
-- The `~/.nimble` folder is cached, so only the first run (or a cache-key bump) pays the full compile time
-- `nwn_nwsync_write` is passed to the separate `nwsync_pages` job as a build artifact, so that job doesn't need to install or build anything itself
+- **NWN server data:** downloads the official NWN dedicated server package (pinned via `NWNSERVER_VERSION` in the workflow's `env:` block, cached) to provide `nwscript.nss` and the standard includes via `NWN_ROOT`/`NWN_HOME`, which the compiler needs
+- **Versions:** resolves the newest `nasher` tag and the newest 2.x tag of `neverwinter.nim` on every run (`nasher.nimble` allows `neverwinter >= 2.3.0 & < 3.0.0`); both tags are part of the cache keys
+- **nasher build:** nasher only imports `neverwinter.nim` as a library, but installing it as a regular dependency would compile all of its ~30 command-line tools, which takes most of the build time. So its source is checked out and registered via `nimble develop --add:` instead (the same approach as nasher's own `.github/actions/neverwinter-source`), and only nasher itself is compiled
+- **Binary cache:** the compiled `nasher` is cached per nasher/neverwinter.nim tag pair. On a cache hit, Nim, nimble and the whole build step are skipped
+- **neverwinter.nim tools:** `nwn_script_comp` (called by nasher as an external compiler) and `nwn_nwsync_write` (for the nwsync repo) come prebuilt from the `neverwinter-x86_64-linux-gnu.zip` release asset of the same tag, are cached, and are added to `PATH`
+- **Hand-over:** `nwn_nwsync_write` is passed to the separate `nwsync_pages` job as a build artifact, so that job doesn't need to install, download or build anything itself
 
 ---
 
@@ -76,4 +78,6 @@ Rather than using a pre-built third-party wrapper, the `ci_build` job builds eve
 - **Version history:** GitHub Pages replaces the entire published site on every deploy, so `repository.json` only ever lists the *current* build's version. Fine for small test projects; a real version history would need additional logic to merge in prior entries instead of overwriting them.
 - **GitHub Pages limits:** roughly 1 GB published site size and 100 GB/month bandwidth (soft limits). For larger content packs (lots of textures, voice, etc.), swap the final "Deploy to GitHub Pages" step for your own static host (rsync/rclone to a server, S3, ...) — the nwsync build and `repository.json` generation stay the same either way.
 - **Private repos:** GitHub Pages only works from a private repo on GitHub Pro (personal) or Team/Enterprise (orgs) — on the Free plan the repo must stay public for Pages (and therefore the in-game nwsync URL) to work at all.
+- **Automatically following versions:** `nasher` and `neverwinter.nim` are not pinned — each run uses the newest nasher tag and the newest 2.x tag of `neverwinter.nim`. A new release can therefore change the build behaviour. To pin a version, replace the tag lookup in the "Resolve nasher and neverwinter.nim versions" step with a fixed tag.
+- **Release timing:** the `neverwinter.nim` tools are downloaded from the release of the newest tag. If you push right when a new tag appears but before its assets are uploaded, the download step fails with an error; simply re-run the workflow.
 - **Pinned versions to revisit occasionally:** `NWNSERVER_VERSION` in the workflow's `env:` block (bump when you need newer game data), and the major versions of the third-party/GitHub Actions used (`actions/checkout`, `actions/cache`, `actions/upload-artifact`, `actions/download-artifact`, `softprops/action-gh-release`, `actions/upload-pages-artifact`, `actions/deploy-pages`, `jiro4989/setup-nim-action`) — check periodically for new majors.

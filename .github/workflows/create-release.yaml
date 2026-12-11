@@ -38,35 +38,105 @@ jobs:
           unzip -q "nwnee-dedicated-${NWNSERVER_VERSION}.zip" -d "$NWN_ROOT"
           rm "nwnee-dedicated-${NWNSERVER_VERSION}.zip"
 
-      # "nimble install nasher" automatically builds neverwinter.nim (and thus
-      # nwn_script_comp) as a dependency.
+      # Resolve the newest released versions once, so that every following step
+      # (and every cache key) uses the same ones. nasher.nimble currently allows
+      # neverwinter >= 2.3.0 & < 3.0.0, hence the newest 2.x tag of neverwinter.nim.
+      - name: Resolve nasher and neverwinter.nim versions
+        id: refs
+        run: |
+          nasher_tag=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/squattingmonk/nasher '[0-9]*' | head -n 1 | sed 's|.*refs/tags/||')
+          nw_tag=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/niv/neverwinter.nim '2.*' | head -n 1 | sed 's|.*refs/tags/||')
+          if [ -z "$nasher_tag" ] || [ -z "$nw_tag" ]; then
+            echo "Could not resolve release tags (nasher='$nasher_tag', neverwinter.nim='$nw_tag')"
+            exit 1
+          fi
+          echo "nasher=$nasher_tag" >> "$GITHUB_OUTPUT"
+          echo "nw=$nw_tag" >> "$GITHUB_OUTPUT"
+          echo "Using nasher $nasher_tag with neverwinter.nim $nw_tag"
+
+      # The compiled nasher binary itself is cached, so once a version has been
+      # built, later runs skip Nim, nimble and the whole build below.
+      - name: Cache nasher binary
+        id: cache-nasher
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/nasher-bin
+          key: nasher-${{ steps.refs.outputs.nasher }}-nw-${{ steps.refs.outputs.nw }}
+
       - name: Setup Nim
+        if: steps.cache-nasher.outputs.cache-hit != 'true'
         uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: stable
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Cache for ~/.nimble: nasher + neverwinter.nim are compiled from
-      # source code, which takes a few minutes during the very first run.
-      # With a cache hit, this step is skipped thereafter..
+      # Cache for ~/.nimble: only nasher's dependencies end up in here now,
+      # not the ~30 command-line tools of neverwinter.nim.
       - name: Cache nimble packages
+        if: steps.cache-nasher.outputs.cache-hit != 'true'
         uses: actions/cache@v5
         with:
           path: ~/.nimble
-          key: ${{ runner.os }}-nimble-nasher
+          key: ${{ runner.os }}-nimble-deps-${{ steps.refs.outputs.nasher }}-${{ steps.refs.outputs.nw }}
+          restore-keys: |
+            ${{ runner.os }}-nimble-deps-
 
-      - name: Install nasher
-        run: nimble install nasher -y
+      # nasher only imports neverwinter's modules. Installing neverwinter.nim as a
+      # regular dependency would also build all of its command-line tools, which
+      # takes most of the build time. So its source is checked out and registered
+      # in nimble's develop mode instead (same approach as the nasher repository's
+      # own .github/actions/neverwinter-source).
+      - name: Build nasher
+        if: steps.cache-nasher.outputs.cache-hit != 'true'
+        env:
+          NASHER_TAG: ${{ steps.refs.outputs.nasher }}
+          NW_TAG: ${{ steps.refs.outputs.nw }}
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 --branch "$NASHER_TAG" https://github.com/squattingmonk/nasher "$RUNNER_TEMP/nasher-src"
+          git -c advice.detachedHead=false clone --depth 1 --branch "$NW_TAG" https://github.com/niv/neverwinter.nim "$RUNNER_TEMP/neverwinter-src"
+          cd "$RUNNER_TEMP/nasher-src"
+          nimble develop --add:"$RUNNER_TEMP/neverwinter-src"
+          nimble install -y --depsOnly
+          nimble build -Y -d:release
+          mkdir -p "$RUNNER_TEMP/nasher-bin"
+          install -m755 nasher "$RUNNER_TEMP/nasher-bin/nasher"
 
-      # When installing 'nasher', 'nimble' also built its dependency, 'neverwinter.nim'
-      # —including 'nwn_nwsync_write', which the 'nwsync_pages' job (further down)
-      # requires. It is passed along here as an artifact, avoiding the need to download
-      # or build it separately in that subsequent step.
+      - name: Add nasher to PATH
+        run: echo "$RUNNER_TEMP/nasher-bin" >> "$GITHUB_PATH"
+
+      # nasher calls nwn_script_comp as an external binary, and the nwsync_pages
+      # job (further down) needs nwn_nwsync_write. Since neverwinter.nim is no
+      # longer built from source here, both come prebuilt from the release of
+      # the same tag that nasher was compiled against.
+      - name: Cache neverwinter.nim tools
+        id: cache-nwtools
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/nwtools
+          key: nwtools-${{ steps.refs.outputs.nw }}
+
+      - name: Download neverwinter.nim tools
+        if: steps.cache-nwtools.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NW_TAG: ${{ steps.refs.outputs.nw }}
+        run: |
+          gh release download "$NW_TAG" -R niv/neverwinter.nim --pattern "neverwinter-x86_64-linux-gnu.zip" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/nwtools"
+          unzip -o -j "$RUNNER_TEMP/neverwinter-x86_64-linux-gnu.zip" nwn_script_comp nwn_nwsync_write -d "$RUNNER_TEMP/nwtools"
+          chmod +x "$RUNNER_TEMP/nwtools/nwn_script_comp" "$RUNNER_TEMP/nwtools/nwn_nwsync_write"
+          rm "$RUNNER_TEMP/neverwinter-x86_64-linux-gnu.zip"
+
+      - name: Add neverwinter.nim tools to PATH
+        run: echo "$RUNNER_TEMP/nwtools" >> "$GITHUB_PATH"
+
+      # Passed along as an artifact for the nwsync_pages job, so that job
+      # doesn't need to download anything itself.
       - name: Upload nwsync tools artifact
         uses: actions/upload-artifact@v7
         with:
           name: nwsync-tools
-          path: ~/.nimble/bin/nwn_nwsync_write
+          path: ${{ runner.temp }}/nwtools/nwn_nwsync_write
 
       # this builds the group specified in nasher.cfg
       - name: Build module and components
@@ -181,7 +251,7 @@ jobs:
             --with-module \
             --mod-uuid="${{ vars.MODULE_UUID }}" \
             nwsync_output/ \
-            "$MODFILE" \
+            "$MODFILE"
 
           # Prevents GitHub Pages from filtering/modifying the folder
           # structure (data/, manifests/) via Jekyll.
